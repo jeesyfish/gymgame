@@ -574,9 +574,10 @@ function gsProtectionSet(t) {
   }
   return protectedIds;
 }
-function entryPool(t, activeDay) { // 排除存活、他站预留与大满贯冲突选手；门槛过滤在正/资格赛池各自进行
+function entryPool(t, activeDay) { // 排除存活、他站预留、大满贯冲突与总决赛备战选手；门槛过滤在正/资格赛池各自进行
   const busy = busySet(activeDay), reserved = plannedEntrySet(t.id), gsProtected = gsProtectionSet(t);
-  return state.players.filter(p => !busy.has(p.id) && !reserved.has(p.id) && !gsProtected.has(p.id));
+  const finalsProtected = finalsEntryFreezeSet();
+  return state.players.filter(p => !busy.has(p.id) && !reserved.has(p.id) && !gsProtected.has(p.id) && !finalsProtected.has(p.id));
 }
 // 池子只做门槛/排除过滤，周限额与出勤抽签由 lotterySelect 统一处理（其放宽链依赖未过滤池）
 function mainPool(t) { // 正赛池：≤ 正赛门槛且不在禁入区；直接入围者按正赛首日检查赛程冲突
@@ -893,6 +894,13 @@ function fillDraw(t, directEntrants, qualEntrants) {
 function finalsQualifiers() {
   const all = allByRanking();
   return all.slice(0, 8).map(p => p.id);
+}
+// 总决赛前 7 天至赛事结束，入围者暂停报名其他赛事；开赛后沿用实际建签名单
+function finalsEntryFreezeSet() {
+  const event = state.season.calendar.find(e => e.level === 'FINALS');
+  if (!event || state.season.day < event.startDay - 7 || state.season.day > event.startDay + 4) return new Set();
+  const built = state.tournaments.find(t => t.finals && t.id === event.id);
+  return new Set(built ? built.top8 : state.players.concat([state.user]).filter(p => p.ranking <= 8).map(p => p.id));
 }
 function buildFinals(event) {
   const top8 = finalsQualifiers();
@@ -1234,6 +1242,7 @@ function settleDay(playerResult) {
 // （位次 < 直接名额 → 直通正赛；否则落入资格赛）；正赛门槛 < 排名 ≤ 资格赛门槛 → 资格赛；否则不可报。
 // ITF 特例：正赛池同为前 500，但直接区按"弱者优先"（排名数值最高）取人；资格赛无限制。
 function playerEntryFor(e) {
+  if (finalsEntryFreezeSet().has(USER_ID)) return null;
   const c = cfg().entryCutoff[e.level];
   if (!c) return null;
   const elig = entryEligibility(e.level, state.user.ranking);
@@ -1521,7 +1530,8 @@ function advanceToDay(rel) {
     state.today = buildUserMatch(state.tournaments.find(x => x.id === t.id), null);
     return;
   }
-  state.today = buildUserMatch(aliveT, userEntry && { id: userEntry.event.id });
+  const currentAliveT = aliveT || state.tournaments.find(t => t.status === 'inProgress' && t.userStatus === 'alive');
+  state.today = buildUserMatch(currentAliveT, userEntry && { id: userEntry.event.id });
 }
 
 /* ########################################################################
@@ -1633,6 +1643,7 @@ function realizeCommit() {
 function commitEntry(eventId) {
   if (state.userEntry) return 'busy'; // 单席位：预约中不可再报
   if (state.tournaments.some(t => t.status === 'inProgress' && t.userStatus === 'alive')) return 'alive';
+  if (finalsEntryFreezeSet().has(USER_ID)) return 'finals';
   const e = state.season.calendar.find(x => x.id === eventId);
   if (!e || e.level === 'FINALS') return 'bad';
   const form = playerEntryFor(e);
@@ -2096,6 +2107,7 @@ function resetAll() {
 }
 // 下一场可报名赛事（无赛可报时展示）：往后扫描赛历，按门槛链找最近可报站
 function nextEnterableEvent() {
+  if (finalsEntryFreezeSet().has(USER_ID)) return null;
   for (let d = state.season.day + 1; d <= seasonLength(); d++) {
     const evs = state.season.calendar.filter(e => e.startDay === d && e.level !== 'FINALS')
       .sort((a, b) => LEVEL_META[b.level].rank - LEVEL_META[a.level].rank);
@@ -2316,21 +2328,23 @@ function renderEntrySelect() {
   const end = Math.min(state.season.day + win, seasonLength());
   const list = state.season.calendar.filter(e => e.level !== 'FINALS' && e.startDay >= state.season.day && e.startDay <= end)
     .sort((a, b) => LEVEL_META[b.level].rank - LEVEL_META[a.level].rank || a.startDay - b.startDay);
+  const finalsLocked = finalsEntryFreezeSet().has(USER_ID);
   let anyEnter = false;
   const rows = list.map(e => {
     const form = playerEntryFor(e);
     if (form) anyEnter = true;
     const dayTxt = e.startDay === state.season.day ? '今日开赛' : (e.startDay - state.season.day) + ' 天后开赛';
-    const formTxt = form === 'direct' ? '直通正赛' : form === 'qual' ? '资格赛' : '不可报';
+    const formTxt = finalsLocked ? '总决赛备战' : form === 'direct' ? '直通正赛' : form === 'qual' ? '资格赛' : '不可报';
     return `<button class="btn btn-ghost btn-block ent-btn mb" ${form ? '' : 'disabled'} data-ev="${e.id}" data-form="${form || 'no'}"
       style="justify-content:space-between;display:flex" onclick="PT.a('enterEvent','${e.id}')">
       <span>${lvBadge(e.level)} ${esc(e.name)}　<span class="muted small">第 ${e.startDay} 赛日 · ${dayTxt}</span></span>
       <span class="${form ? 'up' : 'muted'}">${formTxt}</span></button>`;
   }).join('');
-  const nxt = anyEnter ? '' : `<p class="muted mb">窗口内暂无可报赛事。${(() => { const n = nextEnterableEvent(); return n ? `下一场可报：<b>${n.in} 天后</b> ${lvBadge(n.event.level)} ${esc(n.event.name)}` : '本赛季已无适合你排名的赛事'; })()}</p>`;
+  const nxt = finalsLocked || anyEnter ? '' : `<p class="muted mb">窗口内暂无可报赛事。${(() => { const n = nextEnterableEvent(); return n ? `下一场可报：<b>${n.in} 天后</b> ${lvBadge(n.event.level)} ${esc(n.event.name)}` : '本赛季已无适合你排名的赛事'; })()}</p>`;
   return `<div class="card">
     <h3>第 ${state.season.day} 赛日 · 选择报名赛事</h3>
     <p class="muted small mb">今日开赛与未来 ${win} 天内赛事，按级别从高到低排列；点选即锁定席位（单席位制），或直接休息。</p>
+    ${finalsLocked ? '<p class="info-box mb">你已入围 ATP 年终总决赛。开赛前 7 天至总决赛结束为备战期，暂停报名其他赛事。</p>' : ''}
     ${rows || '<p class="muted mb">窗口内无赛事。</p>'}
     ${nxt}
     <button class="btn btn-block mt" onclick="PT.a('restDay')">休息一天</button>
@@ -3043,6 +3057,7 @@ function handleAction(name, arg, arg2, arg3) {
       const r = commitEntry(arg);
       if (r === 'busy') toast('你已持有一个赛事席位（单席位制）：请先完成或取消');
       else if (r === 'alive') toast('你正在赛事中：出局后才能报名新赛事');
+      else if (r === 'finals') toast('你已入围年终总决赛：备战期暂停报名其他赛事');
       else if (r === 'cutoff') toast('你的排名不满足该赛事入围门槛');
       break;
     }
