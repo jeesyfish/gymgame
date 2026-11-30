@@ -170,6 +170,11 @@ canvas.chart{width:100%;height:180px;background:#FFF;border:1px solid var(--line
  * 第 10 章 · 全局配置
  * ######################################################################## */
 const SAVE_KEY = 'pushupTennis.save.v1';   // 存档键（schema v1，见第 8 章）
+const CLOUD_META_KEY = 'pushupTennis.cloud.v1';
+const CLOUD_CONFIG = {
+  url: 'https://ahpxwseuajpomcjetdwl.supabase.co',
+  anonKey: 'sb_publishable_Fec04HSilv3y0o9WJ0l0kQ_My_piPGc',
+};
 const USER_ID  = 1001;                     // 玩家固定 id（AI 为 1~1000）
 
 // 赛事级别元数据：签表 / 轮数 / 种子数 / 入围排名门槛（第 5.1 章）
@@ -1749,11 +1754,165 @@ function newSeason() {
   enforceArchiveBudget(); // 9.4 归档后容量兜底（超限裁剪最早赛季的 AI 逐局比分）
 }
 /* ########################################################################
- * 第 8 章 · 存档（localStorage，schema v1）与备份
+ * 第 8 章 · 存档（localStorage + Supabase 云同步，schema v1）与备份
  * ######################################################################## */
+let cloudMeta = { code: null, revision: 0, dirty: false, lastSyncedAt: null };
+let cloudReady = false, cloudConflict = false, cloudError = '';
+let cloudTimer = null, cloudLocalVersion = 0, cloudGeneration = 0, cloudChain = Promise.resolve();
+
+function normalizeSaveCode(raw) {
+  const code = String(raw || '').toUpperCase().replace(/-/g, '').trim();
+  return /^[A-Z2-7]{32}$/.test(code) ? code : null;
+}
+function formatSaveCode(code) { return String(code || '').replace(/(.{4})(?=.)/g, '$1-'); }
+function generateSaveCode() {
+  const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
+  const bytes = new Uint8Array(20); // 160 位随机熵，存档码即访问凭证
+  crypto.getRandomValues(bytes);
+  let value = 0, bits = 0, code = '';
+  for (const b of bytes) {
+    value = (value << 8) | b; bits += 8;
+    while (bits >= 5) { code += alphabet[(value >>> (bits - 5)) & 31]; bits -= 5; }
+  }
+  return code;
+}
+function saveCloudMeta() {
+  try { localStorage.setItem(CLOUD_META_KEY, JSON.stringify(cloudMeta)); } catch (e) { /* 本地元数据失败不阻断游戏 */ }
+}
+function readCloudMeta() {
+  try {
+    const m = JSON.parse(localStorage.getItem(CLOUD_META_KEY));
+    const code = m && normalizeSaveCode(m.code);
+    if (code) return { code, revision: Math.max(0, +m.revision || 0), dirty: !!m.dirty,
+      lastSyncedAt: typeof m.lastSyncedAt === 'string' ? m.lastSyncedAt : null };
+  } catch (e) { /* 损坏的连接信息按未连接处理 */ }
+  return { code: null, revision: 0, dirty: false, lastSyncedAt: null };
+}
+function disconnectCloud() {
+  clearTimeout(cloudTimer); cloudTimer = null; cloudGeneration++;
+  try { localStorage.removeItem(CLOUD_META_KEY); } catch (e) { /* 忽略 */ }
+  cloudMeta = { code: null, revision: 0, dirty: false, lastSyncedAt: null };
+  cloudReady = false; cloudConflict = false; cloudError = '';
+}
+function cloudConfigured() { return !!(CLOUD_CONFIG.url && CLOUD_CONFIG.anonKey); }
+async function cloudRequest(name, body) {
+  if (!cloudConfigured()) throw new Error('站长尚未配置 Supabase');
+  const res = await fetch(CLOUD_CONFIG.url.replace(/\/$/, '') + '/rest/v1/rpc/' + name, {
+    method: 'POST',
+    headers: { apikey: CLOUD_CONFIG.anonKey, Authorization: 'Bearer ' + CLOUD_CONFIG.anonKey,
+      'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  if (!res.ok) throw new Error('云端返回 HTTP ' + res.status);
+  const rows = await res.json();
+  return Array.isArray(rows) && rows[0] ? rows[0] : null;
+}
+function cloudLoad(code) { return cloudRequest('load_cloud_save', { p_code: code }); }
+function cloudPush(code, data, expectedRevision) {
+  return cloudRequest('write_cloud_save', { p_code: code, p_data: data, p_expected_revision: expectedRevision });
+}
+function scheduleCloudSync() {
+  if (!cloudReady || !cloudMeta.code || cloudConflict || !state) return;
+  clearTimeout(cloudTimer);
+  cloudTimer = setTimeout(() => {
+    syncCloudNow().then(() => { if (state && state.ui.tab === 'settings') render(); });
+  }, 700);
+}
 function save() {
-  try { localStorage.setItem(SAVE_KEY, JSON.stringify(state)); }
-  catch (e) { toast('存档失败：' + e.message); }
+  try {
+    localStorage.setItem(SAVE_KEY, JSON.stringify(state));
+    cloudLocalVersion++;
+    if (cloudMeta.code) { cloudMeta.dirty = true; saveCloudMeta(); }
+    scheduleCloudSync();
+  } catch (e) { toast('存档失败：' + e.message); }
+}
+function syncCloudNow() {
+  clearTimeout(cloudTimer); cloudTimer = null;
+  cloudChain = cloudChain.then(async () => {
+    if (!cloudReady || !cloudMeta.code || !cloudMeta.dirty || !state || cloudConflict)
+      return cloudConflict ? 'conflict' : 'idle';
+    const code = cloudMeta.code, revision = cloudMeta.revision, version = cloudLocalVersion;
+    const generation = cloudGeneration, snapshot = deepCopy(state);
+    cloudError = '';
+    try {
+      const record = await cloudPush(code, snapshot, revision);
+      if (cloudMeta.code !== code || cloudGeneration !== generation) return 'stale';
+      if (!record) { cloudConflict = true; cloudMeta.dirty = true; saveCloudMeta(); return 'conflict'; }
+      cloudMeta.revision = +record.revision;
+      cloudMeta.lastSyncedAt = record.updated_at || new Date().toISOString();
+      cloudMeta.dirty = version !== cloudLocalVersion;
+      saveCloudMeta();
+      if (cloudMeta.dirty) scheduleCloudSync();
+      return 'saved';
+    } catch (e) {
+      if (cloudGeneration !== generation) return 'stale';
+      cloudError = e.message; cloudMeta.dirty = true; saveCloudMeta();
+      return 'error';
+    }
+  });
+  return cloudChain;
+}
+async function createCloudSave() {
+  if (!state) return 'idle';
+  cloudGeneration++;
+  cloudMeta = { code: generateSaveCode(), revision: 0, dirty: true, lastSyncedAt: null };
+  cloudReady = true; cloudConflict = false; cloudError = '';
+  saveCloudMeta();
+  return syncCloudNow();
+}
+async function adoptCloudRecord(record, code) {
+  if (!record || !validateSave(record.data)) throw new Error('云端存档校验失败，未覆盖本地存档');
+  const previousRaw = localStorage.getItem(SAVE_KEY), previousMeta = cloudMeta;
+  clearTimeout(cloudTimer); cloudTimer = null; cloudGeneration++;
+  cloudReady = false;
+  cloudMeta = { code: null, revision: 0, dirty: false, lastSyncedAt: null };
+  try {
+    localStorage.setItem(SAVE_KEY, JSON.stringify(record.data));
+    if (load() !== 'ok') throw new Error('云端存档迁移失败，未覆盖本地存档');
+    cloudMeta = { code, revision: +record.revision, dirty: false,
+      lastSyncedAt: record.updated_at || new Date().toISOString() };
+    cloudReady = true; cloudConflict = false; cloudError = '';
+    saveCloudMeta();
+    return 'ok';
+  } catch (e) {
+    if (previousRaw == null) localStorage.removeItem(SAVE_KEY);
+    else localStorage.setItem(SAVE_KEY, previousRaw);
+    cloudMeta = previousMeta;
+    load();
+    throw e;
+  }
+}
+async function restoreCloudOnStartup() {
+  cloudMeta = readCloudMeta();
+  if (!cloudMeta.code) return 'none';
+  if (!cloudConfigured()) { cloudError = '站长尚未配置 Supabase，当前使用本地存档'; return 'config'; }
+  cloudReady = true;
+  try {
+    const record = await cloudLoad(cloudMeta.code);
+    if (!record) { cloudError = '云端没有找到这个存档码，已保留本地存档'; return 'missing'; }
+    const remoteRevision = +record.revision;
+    if (!state || remoteRevision > cloudMeta.revision) {
+      if (state && cloudMeta.dirty) { cloudConflict = true; return 'conflict'; }
+      await adoptCloudRecord(record, cloudMeta.code);
+      UI.corrupt = false;
+      return 'loaded';
+    }
+    if (remoteRevision < cloudMeta.revision) { cloudConflict = true; return 'conflict'; }
+    if (cloudMeta.dirty) return await syncCloudNow();
+    return 'ok';
+  } catch (e) {
+    cloudError = e.message;
+    return 'error';
+  }
+}
+async function forceCloudUpload() {
+  if (!cloudMeta.code || !state) return 'idle';
+  const record = await cloudLoad(cloudMeta.code);
+  if (!record) { cloudError = '云端没有找到这个存档码'; return 'missing'; }
+  cloudMeta.revision = +record.revision;
+  cloudMeta.dirty = true; cloudReady = true; cloudConflict = false;
+  saveCloudMeta();
+  return syncCloudNow();
 }
 // 11.6：启动校验 schema 版本与 JSON 完整性
 function validateSave(o) {
@@ -1932,6 +2091,7 @@ function resetAll() {
   // 重新开始前把设置页当前值（含排队修改）存入偏好键，重建时立即生效（11.7）
   if (state && state.config) savePrefs(Object.assign(loadPrefs(), { config: state.config.queued }));
   localStorage.removeItem(SAVE_KEY);
+  disconnectCloud(); // 云端存档保留，但避免刷新后自动恢复到刚清空的游戏
   state = null;
 }
 // 下一场可报名赛事（无赛可报时展示）：往后扫描赛历，按门槛链找最近可报站
@@ -1974,7 +2134,7 @@ function enforceArchiveBudget(limit) {
  * 第 9 章 · 界面
  * ######################################################################## */
 // 内存态 UI（不存档）：对局步骤 / 结算快照 / 弹窗
-const UI = { step: 'idle', lastSet: null, lastSettlement: null, pendingReps: null, corrupt: false, onboardErr: '', histAll: false };
+const UI = { step: 'idle', lastSet: null, lastSettlement: null, pendingReps: null, corrupt: false, onboardErr: '', histAll: false, cloudBusy: false, pendingCloud: null };
 const TABS = [['today', '今日比赛'], ['calendar', '赛程日历'], ['rankings', '排名榜'], ['profile', '我的数据'], ['settings', '设置']];
 
 function toast(msg) {
@@ -2725,6 +2885,37 @@ function drawPointsChart() {
 }
 
 /* ---------- 9.5 设置 ---------- */
+function renderCloudSettings() {
+  if (!cloudConfigured()) return `<div class="card"><h3>云存档（存档码同步）</h3>
+    <p class="warn-box">站长尚未在 index.html 的 CLOUD_CONFIG 中填写 Supabase 配置。当前仍可正常使用本地存档。</p></div>`;
+  if (!cloudMeta.code) return `<div class="card"><h3>云存档（存档码同步）</h3>
+    <p class="muted small">创建后每次保存都会自动同步到 Supabase；在另一台设备输入同一存档码即可恢复。本地存档仍保留，断网也能继续玩。</p>
+    <div class="row"><button class="btn btn-sm" ${UI.cloudBusy ? 'disabled' : ''} onclick="PT.a('cloudCreate')">创建云存档</button></div>
+    <hr><label class="muted small" for="cloud-code-input">已有存档码</label>
+    <input id="cloud-code-input" class="input mt" maxlength="39" autocomplete="off" spellcheck="false" placeholder="XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX">
+    <div class="row mt"><button class="btn btn-ghost btn-sm" ${UI.cloudBusy ? 'disabled' : ''} onclick="PT.a('cloudConnect',document.getElementById('cloud-code-input').value)">连接已有存档</button></div>
+    <p class="warn-box mt">存档码就是完整读写凭证，不要公开分享。任何拿到它的人都能读取或覆盖这份云存档。</p></div>`;
+  let status;
+  if (cloudConflict) status = '<p class="warn-box">版本冲突：本地和云端都有新修改。请选择保留哪一边，未选择前不会自动覆盖。</p>';
+  else if (cloudError) status = `<p class="warn-box">同步失败：${esc(cloudError)}。本地修改已保留，可联网后重试。</p>`;
+  else if (cloudMeta.dirty) status = '<p class="info-box">有修改等待同步…</p>';
+  else if (cloudReady) status = '<p class="info-box">已同步到服务端。</p>';
+  else status = '<p class="info-box">正在连接云端…</p>';
+  return `<div class="card"><h3>云存档（存档码同步）<span class="tag">版本 ${cloudMeta.revision}</span></h3>
+    ${status}
+    <p class="muted small">存档码（请勿泄露）</p>
+    <textarea class="input" rows="2" readonly onclick="this.select()" aria-label="云存档码">${formatSaveCode(cloudMeta.code)}</textarea>
+    <div class="row mt">
+      <button class="btn btn-ghost btn-sm" onclick="PT.a('cloudCopy')">复制存档码</button>
+      <button class="btn btn-sm" ${UI.cloudBusy ? 'disabled' : ''} onclick="PT.a('cloudSync')">立即同步</button>
+      <button class="btn btn-ghost btn-sm" ${UI.cloudBusy ? 'disabled' : ''} onclick="PT.a('cloudDownloadFlow')">从云端下载</button>
+      <button class="btn btn-ghost btn-sm" onclick="PT.a('cloudDisconnectFlow')">断开</button>
+    </div>
+    ${cloudConflict ? `<div class="row mt"><button class="btn btn-sm" onclick="PT.a('cloudDownloadFlow')">下载云端版本</button>
+      <button class="btn btn-danger btn-sm" onclick="PT.a('cloudForceFlow')">上传本地并覆盖云端</button></div>` : ''}
+    ${cloudMeta.lastSyncedAt ? `<p class="muted small mt">上次同步：${esc(new Date(cloudMeta.lastSyncedAt).toLocaleString())}</p>` : ''}
+    <p class="muted small mt">换设备：先打开本页，选择「连接已有存档」并输入此码。下载会替换该设备上的本地进度。</p></div>`;
+}
 function renderSettings() {
   const c = cfg(), q = state.config.queued;
   // 11.7 分级生效徽标：赛季结构项（或赛季最后一周的周生效项）下赛季首日生效，其余下周赛事生效；
@@ -2803,6 +2994,7 @@ function renderSettings() {
       <button class="btn btn-danger btn-sm" onclick="PT.a('correctionFlow')">重新输入力竭次数</button>
     </div>
   </div>
+  ${renderCloudSettings()}
   <div class="card">
     <h3>存档备份（第 8 章 / 11.6）</h3>
     <div class="row">
@@ -2934,8 +3126,76 @@ function handleAction(name, arg, arg2, arg3) {
     case 'closeModal': closeModal(); break;
     case 'export': exportSave(); break;
     case 'importClick': document.getElementById('import-file').click(); break;
+    case 'cloudCreate':
+      UI.cloudBusy = true;
+      createCloudSave().then(r => { toast(r === 'saved' ? '云存档已创建，请保存好存档码' : r === 'error' ? '上传失败，本地存档已保留' : '云端版本冲突'); })
+        .catch(e => { cloudError = e.message; }).finally(() => { UI.cloudBusy = false; render(); });
+      break;
+    case 'cloudConnect': {
+      const code = normalizeSaveCode(arg);
+      if (!code) { toast('存档码格式不正确'); break; }
+      UI.cloudBusy = true;
+      cloudLoad(code).then(record => {
+        if (!record) { toast('云端没有找到这个存档码'); return; }
+        if (!validateSave(record.data)) { toast('云端存档校验失败，未连接'); return; }
+        UI.pendingCloud = { code, record };
+        openModal(`<h3>连接并下载云存档？</h3><p class="warn-box">这会替换当前设备上的全部本地进度。请先导出备份；云端内容不会被修改。</p>
+          <div class="btn-row"><button class="btn btn-ghost btn-sm" onclick="PT.a('closeModal')">取消</button>
+          <button class="btn btn-danger btn-sm" onclick="PT.a('cloudConnectDo')">下载并替换本地</button></div>`);
+      }).catch(e => { cloudError = e.message; toast('连接失败：' + e.message); })
+        .finally(() => { UI.cloudBusy = false; render(); });
+      break;
+    }
+    case 'cloudConnectDo': {
+      const pending = UI.pendingCloud;
+      if (!pending) break;
+      closeModal(); UI.cloudBusy = true;
+      adoptCloudRecord(pending.record, pending.code).then(() => { UI.pendingCloud = null; toast('云存档已恢复'); })
+        .catch(e => toast(e.message)).finally(() => { UI.cloudBusy = false; render(); });
+      break;
+    }
+    case 'cloudSync':
+      UI.cloudBusy = true;
+      syncCloudNow().then(r => { toast(r === 'saved' ? '已同步到服务端' : r === 'conflict' ? '发现版本冲突，请选择保留哪一边' : r === 'error' ? '同步失败，本地修改已保留' : '当前已是最新版本'); })
+        .finally(() => { UI.cloudBusy = false; render(); });
+      break;
+    case 'cloudDownloadFlow':
+      openModal(`<h3>下载云端版本？</h3><p class="warn-box">云端版本将替换当前设备上的全部本地进度，本地未同步修改会丢失。建议先导出 JSON 备份。</p>
+        <div class="btn-row"><button class="btn btn-ghost btn-sm" onclick="PT.a('closeModal')">取消</button>
+        <button class="btn btn-danger btn-sm" onclick="PT.a('cloudDownloadDo')">确认下载并替换</button></div>`);
+      break;
+    case 'cloudDownloadDo':
+      closeModal(); UI.cloudBusy = true;
+      cloudLoad(cloudMeta.code).then(record => {
+        if (!record) throw new Error('云端没有找到这个存档码');
+        return adoptCloudRecord(record, cloudMeta.code);
+      }).then(() => toast('已下载云端版本')).catch(e => { cloudError = e.message; toast(e.message); })
+        .finally(() => { UI.cloudBusy = false; render(); });
+      break;
+    case 'cloudForceFlow':
+      openModal(`<h3>用本地版本覆盖云端？</h3><p class="warn-box">云端较新的修改将被本地版本替换，其他设备之后打开会下载这份本地进度。</p>
+        <div class="btn-row"><button class="btn btn-ghost btn-sm" onclick="PT.a('closeModal')">取消</button>
+        <button class="btn btn-danger btn-sm" onclick="PT.a('cloudForceUpload')">确认覆盖云端</button></div>`);
+      break;
+    case 'cloudForceUpload':
+      closeModal(); UI.cloudBusy = true;
+      forceCloudUpload().then(r => { toast(r === 'saved' ? '本地版本已覆盖云端' : '覆盖失败：' + (cloudError || '请重试')); })
+        .catch(e => { cloudError = e.message; toast(e.message); })
+        .finally(() => { UI.cloudBusy = false; render(); });
+      break;
+    case 'cloudDisconnectFlow':
+      openModal(`<h3>断开云同步？</h3><p>仅移除这台设备保存的存档码，<b>本地和云端存档都会保留</b>。之后可凭存档码重新连接。</p>
+        <div class="btn-row"><button class="btn btn-ghost btn-sm" onclick="PT.a('closeModal')">取消</button>
+        <button class="btn btn-sm" onclick="PT.a('cloudDisconnectDo')">确认断开</button></div>`);
+      break;
+    case 'cloudDisconnectDo': disconnectCloud(); closeModal(); toast('已断开，云端存档未删除'); break;
+    case 'cloudCopy':
+      if (navigator.clipboard) navigator.clipboard.writeText(formatSaveCode(cloudMeta.code))
+        .then(() => toast('存档码已复制')).catch(() => toast('复制失败，请手动选中存档码复制'));
+      else toast('请手动选中存档码复制');
+      break;
     case 'resetFlow':
-      openModal(`<h3>重新开始</h3><p class="warn-box">将清空浏览器中的全部存档（选手池、积分、排名、历史），且<b>不可恢复</b>。建议先导出 JSON 备份。</p>
+      openModal(`<h3>重新开始</h3><p class="warn-box">将清空浏览器中的全部本地存档（选手池、积分、排名、历史），且<b>不可恢复</b>。建议先导出 JSON 备份。云端存档不会删除，但这台设备会断开云同步。</p>
         <div class="btn-row"><button class="btn btn-ghost btn-sm" onclick="PT.a('closeModal')">取消</button>
         <button class="btn btn-danger btn-sm" onclick="PT.a('resetFinal')">我已备份/确认清空</button></div>`);
       break;
@@ -3107,6 +3367,7 @@ function onImportFile(ev) {
   rd.readAsText(f);
 }
 function init() {
+  cloudMeta = readCloudMeta();
   const r = load();
   if (r === 'corrupt') UI.corrupt = true;
   document.getElementById('import-file').addEventListener('change', onImportFile);
@@ -3117,8 +3378,15 @@ function init() {
     tournamentOf, playerById, LEVEL_META, defaultConfig, absDayOf, seasonLength, groupStandings,
     busySet, simulatePreseason, generateDayEvents, simulateDayRounds,
     playerEntryFor, nextEnterableEvent, fastForwardQualDays, fastForwardTo, commitEntry, realizeCommit,
+    createCloudSave, syncCloudNow, restoreCloudOnStartup, adoptCloudRecord, forceCloudUpload, disconnectCloud,
+    cloudMeta: () => cloudMeta, cloudStatus: () => ({ ready: cloudReady, conflict: cloudConflict, error: cloudError }),
     _setFFDisable: v => { FF_DISABLED = !!v; } };
   render();
+  restoreCloudOnStartup().then(result => {
+    if (result === 'loaded') toast('已恢复云端最新存档');
+    else if (result === 'conflict') toast('发现云端版本冲突，请到设置页选择保留哪一边');
+    render();
+  });
 }
 init();
 </script>
