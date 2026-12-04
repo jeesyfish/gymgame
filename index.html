@@ -1822,9 +1822,30 @@ async function cloudRequest(name, body) {
   const rows = await res.json();
   return Array.isArray(rows) && rows[0] ? rows[0] : null;
 }
-function cloudLoad(code) { return cloudRequest('load_cloud_save', { p_code: code }); }
-function cloudPush(code, data, expectedRevision) {
-  return cloudRequest('write_cloud_save', { p_code: code, p_data: data, p_expected_revision: expectedRevision });
+async function packCloudData(data) {
+  if (typeof CompressionStream !== 'function') return data;
+  const stream = new Blob([JSON.stringify(data)]).stream().pipeThrough(new CompressionStream('gzip'));
+  const bytes = new Uint8Array(await new Response(stream).arrayBuffer());
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += 32768)
+    binary += String.fromCharCode(...bytes.subarray(i, i + 32768));
+  return { encoding: 'gzip-base64', payload: btoa(binary) };
+}
+async function unpackCloudData(data) {
+  if (!data || data.encoding !== 'gzip-base64') return data;
+  if (typeof DecompressionStream !== 'function') throw new Error('当前浏览器不支持云存档解压，请升级浏览器');
+  const bytes = Uint8Array.from(atob(data.payload), ch => ch.charCodeAt(0));
+  const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'));
+  return JSON.parse(await new Response(stream).text());
+}
+async function cloudLoad(code) {
+  const record = await cloudRequest('load_cloud_save', { p_code: code });
+  if (record) record.data = await unpackCloudData(record.data);
+  return record;
+}
+async function cloudPush(code, data, expectedRevision) {
+  const packed = await packCloudData(data);
+  return cloudRequest('write_cloud_save', { p_code: code, p_data: packed, p_expected_revision: expectedRevision });
 }
 function scheduleCloudSync() {
   if (!cloudReady || !cloudMeta.code || cloudConflict || !state) return;
@@ -1846,7 +1867,6 @@ function syncCloudNow() {
   cloudChain = cloudChain.then(async () => {
     if (!cloudReady || !cloudMeta.code || !cloudMeta.dirty || !state || cloudConflict)
       return cloudConflict ? 'conflict' : 'idle';
-    enforceArchiveBudget();
     const code = cloudMeta.code, revision = cloudMeta.revision, version = cloudLocalVersion;
     const generation = cloudGeneration, snapshot = deepCopy(state);
     cloudError = '';
@@ -2137,10 +2157,10 @@ function nextEnterableEvent() {
   return null;
 }
 
-// 9.4 存档体积兜底：按 2.5MB 文本预算控制 JSONB 体积，满足云端 5MB 检查约束
+// 9.4 本地存档体积兜底：localStorage 约 4MB 上限，按 3.5MB 预算从最早归档赛季起
 // 裁剪 AI 之间比赛的逐局比分（setsTrimmed：胜负/晋级结构保留；玩家比赛不裁剪）
 function enforceArchiveBudget(limit) {
-  const LIM = limit || 2500000;
+  const LIM = limit || 3500000;
   const size = () => JSON.stringify(state).length;
   const trimTournament = (t) => {
     let n = 0;

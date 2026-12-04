@@ -1,5 +1,6 @@
 -- 在 Supabase 项目的 SQL Editor 中完整执行一次。
 -- 存档表不开放 anon 直连；页面只能通过以下两个 RPC 凭完整存档码读写。
+-- data 兼容原始 schema v1 对象与 { encoding: 'gzip-base64', payload } 压缩封装，无需修改表或 RPC。
 
 create table if not exists public.cloud_saves (
   code text primary key check (code ~ '^[A-Z2-7]{32}$'),
