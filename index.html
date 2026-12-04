@@ -1912,7 +1912,9 @@ async function adoptCloudRecord(record, code) {
   cloudReady = false;
   cloudMeta = { code: null, revision: 0, dirty: false, lastSyncedAt: null };
   try {
-    localStorage.setItem(SAVE_KEY, JSON.stringify(record.data));
+    state = record.data;
+    enforceArchiveBudget(2500000);
+    localStorage.setItem(SAVE_KEY, JSON.stringify(state));
     if (load() !== 'ok') throw new Error('云端存档迁移失败，未覆盖本地存档');
     cloudMeta = { code, revision: +record.revision, dirty: false,
       lastSyncedAt: record.updated_at || new Date().toISOString() };
