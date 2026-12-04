@@ -1814,7 +1814,11 @@ async function cloudRequest(name, body) {
       'Content-Type': 'application/json' },
     body: JSON.stringify(body),
   });
-  if (!res.ok) throw new Error('云端返回 HTTP ' + res.status);
+  if (!res.ok) {
+    const error = await res.json().catch(() => null);
+    const detail = error && (error.message || error.error || error.details);
+    throw new Error('云端返回 HTTP ' + res.status + (detail ? '：' + detail : ''));
+  }
   const rows = await res.json();
   return Array.isArray(rows) && rows[0] ? rows[0] : null;
 }
