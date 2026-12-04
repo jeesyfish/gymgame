@@ -1768,7 +1768,7 @@ function newSeason() {
  * 第 8 章 · 存档（localStorage + Supabase 云同步，schema v1）与备份
  * ######################################################################## */
 let cloudMeta = { code: null, revision: 0, dirty: false, lastSyncedAt: null };
-let cloudReady = false, cloudConflict = false, cloudError = '';
+let cloudReady = false, cloudConflict = false, cloudMissing = false, cloudError = '';
 let cloudTimer = null, cloudLocalVersion = 0, cloudGeneration = 0, cloudChain = Promise.resolve();
 
 function normalizeSaveCode(raw) {
@@ -1803,7 +1803,7 @@ function disconnectCloud() {
   clearTimeout(cloudTimer); cloudTimer = null; cloudGeneration++;
   try { localStorage.removeItem(CLOUD_META_KEY); } catch (e) { /* 忽略 */ }
   cloudMeta = { code: null, revision: 0, dirty: false, lastSyncedAt: null };
-  cloudReady = false; cloudConflict = false; cloudError = '';
+  cloudReady = false; cloudConflict = false; cloudMissing = false; cloudError = '';
 }
 function cloudConfigured() { return !!(CLOUD_CONFIG.url && CLOUD_CONFIG.anonKey); }
 async function cloudRequest(name, body) {
@@ -1848,7 +1848,16 @@ function syncCloudNow() {
     try {
       const record = await cloudPush(code, snapshot, revision);
       if (cloudMeta.code !== code || cloudGeneration !== generation) return 'stale';
-      if (!record) { cloudConflict = true; cloudMeta.dirty = true; saveCloudMeta(); return 'conflict'; }
+      if (!record) {
+        const remote = await cloudLoad(code);
+        if (cloudMeta.code !== code || cloudGeneration !== generation) return 'stale';
+        cloudConflict = !!remote;
+        cloudMissing = !remote;
+        cloudError = remote ? '' : '云端没有找到这个存档码，可上传本地存档重新创建';
+        cloudMeta.dirty = true; saveCloudMeta();
+        return remote ? 'conflict' : 'missing';
+      }
+      cloudMissing = false;
       cloudMeta.revision = +record.revision;
       cloudMeta.lastSyncedAt = record.updated_at || new Date().toISOString();
       cloudMeta.dirty = version !== cloudLocalVersion;
@@ -1867,7 +1876,7 @@ async function createCloudSave() {
   if (!state) return 'idle';
   cloudGeneration++;
   cloudMeta = { code: generateSaveCode(), revision: 0, dirty: true, lastSyncedAt: null };
-  cloudReady = true; cloudConflict = false; cloudError = '';
+  cloudReady = true; cloudConflict = false; cloudMissing = false; cloudError = '';
   saveCloudMeta();
   return syncCloudNow();
 }
@@ -1882,7 +1891,7 @@ async function adoptCloudRecord(record, code) {
     if (load() !== 'ok') throw new Error('云端存档迁移失败，未覆盖本地存档');
     cloudMeta = { code, revision: +record.revision, dirty: false,
       lastSyncedAt: record.updated_at || new Date().toISOString() };
-    cloudReady = true; cloudConflict = false; cloudError = '';
+    cloudReady = true; cloudConflict = false; cloudMissing = false; cloudError = '';
     saveCloudMeta();
     return 'ok';
   } catch (e) {
@@ -1900,7 +1909,12 @@ async function restoreCloudOnStartup() {
   cloudReady = true;
   try {
     const record = await cloudLoad(cloudMeta.code);
-    if (!record) { cloudError = '云端没有找到这个存档码，已保留本地存档'; return 'missing'; }
+    if (!record) {
+      cloudMissing = true; cloudConflict = false;
+      cloudError = '云端没有找到这个存档码，可上传本地存档重新创建';
+      return 'missing';
+    }
+    cloudMissing = false;
     const remoteRevision = +record.revision;
     if (!state || remoteRevision > cloudMeta.revision) {
       if (state && cloudMeta.dirty) { cloudConflict = true; return 'conflict'; }
@@ -1919,9 +1933,8 @@ async function restoreCloudOnStartup() {
 async function forceCloudUpload() {
   if (!cloudMeta.code || !state) return 'idle';
   const record = await cloudLoad(cloudMeta.code);
-  if (!record) { cloudError = '云端没有找到这个存档码'; return 'missing'; }
-  cloudMeta.revision = +record.revision;
-  cloudMeta.dirty = true; cloudReady = true; cloudConflict = false;
+  cloudMeta.revision = record ? +record.revision : 0;
+  cloudMeta.dirty = true; cloudReady = true; cloudConflict = false; cloudMissing = false; cloudError = '';
   saveCloudMeta();
   return syncCloudNow();
 }
@@ -2910,7 +2923,8 @@ function renderCloudSettings() {
     <div class="row mt"><button class="btn btn-ghost btn-sm" ${UI.cloudBusy ? 'disabled' : ''} onclick="PT.a('cloudConnect',document.getElementById('cloud-code-input').value)">连接已有存档</button></div>
     <p class="warn-box mt">存档码就是完整读写凭证，不要公开分享。任何拿到它的人都能读取或覆盖这份云存档。</p></div>`;
   let status;
-  if (cloudConflict) status = '<p class="warn-box">版本冲突：本地和云端都有新修改。请选择保留哪一边，未选择前不会自动覆盖。</p>';
+  if (cloudMissing) status = '<p class="warn-box">云端存档不存在，本地进度仍保留。可上传本地存档重新创建，或断开后连接其他存档码。</p>';
+  else if (cloudConflict) status = '<p class="warn-box">版本冲突：本地和云端都有新修改。请选择保留哪一边，未选择前不会自动覆盖。</p>';
   else if (cloudError) status = `<p class="warn-box">同步失败：${esc(cloudError)}。本地修改已保留，可联网后重试。</p>`;
   else if (cloudMeta.dirty) status = '<p class="info-box">有修改等待同步…</p>';
   else if (cloudReady) status = '<p class="info-box">已同步到服务端。</p>';
@@ -2922,10 +2936,11 @@ function renderCloudSettings() {
     <div class="row mt">
       <button class="btn btn-ghost btn-sm" onclick="PT.a('cloudCopy')">复制存档码</button>
       <button class="btn btn-sm" ${UI.cloudBusy ? 'disabled' : ''} onclick="PT.a('cloudSync')">立即同步</button>
-      <button class="btn btn-ghost btn-sm" ${UI.cloudBusy ? 'disabled' : ''} onclick="PT.a('cloudDownloadFlow')">从云端下载</button>
+      <button class="btn btn-ghost btn-sm" ${UI.cloudBusy || cloudMissing ? 'disabled' : ''} onclick="PT.a('cloudDownloadFlow')">从云端下载</button>
       <button class="btn btn-ghost btn-sm" onclick="PT.a('cloudDisconnectFlow')">断开</button>
     </div>
-    ${cloudConflict ? `<div class="row mt"><button class="btn btn-sm" onclick="PT.a('cloudDownloadFlow')">下载云端版本</button>
+    ${cloudMissing ? `<div class="row mt"><button class="btn btn-danger btn-sm" ${UI.cloudBusy ? 'disabled' : ''} onclick="PT.a('cloudForceFlow')">上传本地并重新创建</button></div>`
+      : cloudConflict ? `<div class="row mt"><button class="btn btn-sm" onclick="PT.a('cloudDownloadFlow')">下载云端版本</button>
       <button class="btn btn-danger btn-sm" onclick="PT.a('cloudForceFlow')">上传本地并覆盖云端</button></div>` : ''}
     ${cloudMeta.lastSyncedAt ? `<p class="muted small mt">上次同步：${esc(new Date(cloudMeta.lastSyncedAt).toLocaleString())}</p>` : ''}
     <p class="muted small mt">换设备：先打开本页，选择「连接已有存档」并输入此码。下载会替换该设备上的本地进度。</p></div>`;
@@ -3171,7 +3186,7 @@ function handleAction(name, arg, arg2, arg3) {
     }
     case 'cloudSync':
       UI.cloudBusy = true;
-      syncCloudNow().then(r => { toast(r === 'saved' ? '已同步到服务端' : r === 'conflict' ? '发现版本冲突，请选择保留哪一边' : r === 'error' ? '同步失败，本地修改已保留' : '当前已是最新版本'); })
+      syncCloudNow().then(r => { toast(r === 'saved' ? '已同步到服务端' : r === 'conflict' ? '发现版本冲突，请选择保留哪一边' : r === 'missing' ? '云端存档不存在，可上传本地存档重新创建' : r === 'error' ? '同步失败，本地修改已保留' : '当前已是最新版本'); })
         .finally(() => { UI.cloudBusy = false; render(); });
       break;
     case 'cloudDownloadFlow':
@@ -3187,14 +3202,18 @@ function handleAction(name, arg, arg2, arg3) {
       }).then(() => toast('已下载云端版本')).catch(e => { cloudError = e.message; toast(e.message); })
         .finally(() => { UI.cloudBusy = false; render(); });
       break;
-    case 'cloudForceFlow':
-      openModal(`<h3>用本地版本覆盖云端？</h3><p class="warn-box">云端较新的修改将被本地版本替换，其他设备之后打开会下载这份本地进度。</p>
+    case 'cloudForceFlow': {
+      const missing = cloudMissing;
+      openModal(`<h3>${missing ? '重新创建云存档？' : '用本地版本覆盖云端？'}</h3><p class="warn-box">${missing
+        ? '云端存档已不存在，将使用当前本地进度和原存档码重新创建。其他设备之后可继续连接此存档码。'
+        : '云端较新的修改将被本地版本替换，其他设备之后打开会下载这份本地进度。'}</p>
         <div class="btn-row"><button class="btn btn-ghost btn-sm" onclick="PT.a('closeModal')">取消</button>
-        <button class="btn btn-danger btn-sm" onclick="PT.a('cloudForceUpload')">确认覆盖云端</button></div>`);
+        <button class="btn btn-danger btn-sm" onclick="PT.a('cloudForceUpload')">${missing ? '确认重新创建' : '确认覆盖云端'}</button></div>`);
       break;
+    }
     case 'cloudForceUpload':
       closeModal(); UI.cloudBusy = true;
-      forceCloudUpload().then(r => { toast(r === 'saved' ? '本地版本已覆盖云端' : '覆盖失败：' + (cloudError || '请重试')); })
+      forceCloudUpload().then(r => { toast(r === 'saved' ? '本地存档已上传到云端' : '上传失败：' + (cloudError || '请重试')); })
         .catch(e => { cloudError = e.message; toast(e.message); })
         .finally(() => { UI.cloudBusy = false; render(); });
       break;
@@ -3394,7 +3413,7 @@ function init() {
     busySet, simulatePreseason, generateDayEvents, simulateDayRounds,
     playerEntryFor, nextEnterableEvent, fastForwardQualDays, fastForwardTo, commitEntry, realizeCommit,
     createCloudSave, syncCloudNow, restoreCloudOnStartup, adoptCloudRecord, forceCloudUpload, disconnectCloud,
-    cloudMeta: () => cloudMeta, cloudStatus: () => ({ ready: cloudReady, conflict: cloudConflict, error: cloudError }),
+    cloudMeta: () => cloudMeta, cloudStatus: () => ({ ready: cloudReady, conflict: cloudConflict, missing: cloudMissing, error: cloudError }),
     _setFFDisable: v => { FF_DISABLED = !!v; } };
   render();
   restoreCloudOnStartup().then(result => {
