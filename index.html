@@ -1846,6 +1846,7 @@ function syncCloudNow() {
   cloudChain = cloudChain.then(async () => {
     if (!cloudReady || !cloudMeta.code || !cloudMeta.dirty || !state || cloudConflict)
       return cloudConflict ? 'conflict' : 'idle';
+    enforceArchiveBudget();
     const code = cloudMeta.code, revision = cloudMeta.revision, version = cloudLocalVersion;
     const generation = cloudGeneration, snapshot = deepCopy(state);
     cloudError = '';
@@ -2136,11 +2137,11 @@ function nextEnterableEvent() {
   return null;
 }
 
-// 9.4 存档体积兜底：localStorage 约 4MB 上限，按 3.5MB 预算从最早归档赛季起
+// 9.4 存档体积兜底：按 2.5MB 文本预算控制 JSONB 体积，满足云端 5MB 检查约束
 // 裁剪 AI 之间比赛的逐局比分（setsTrimmed：胜负/晋级结构保留；玩家比赛不裁剪）
 function enforceArchiveBudget(limit) {
-  const LIM = limit || 3500000;
-  const size = () => { try { return (localStorage.getItem(SAVE_KEY) || '').length; } catch (e) { return 0; } };
+  const LIM = limit || 2500000;
+  const size = () => JSON.stringify(state).length;
   const trimTournament = (t) => {
     let n = 0;
     const trim = (m) => { if (m && m.played && m.sets.length && m.a !== USER_ID && m.b !== USER_ID) { m.sets = []; m.setsTrimmed = true; n++; } };
@@ -2148,15 +2149,16 @@ function enforceArchiveBudget(limit) {
     else { t.rounds.forEach(r => r.matches.forEach(trim)); t.qual.rounds.forEach(qr => qr.matches.forEach(trim)); }
     return n;
   };
-  let guard = 0;
-  while (size() > LIM && guard++ < 40) {
+  let changed = false;
+  while (size() > LIM) {
     const cand = (state.archive || []).find(t => trimTournament(t) > 0);
-    if (!cand) { // 全部已裁剪仍超限：丢弃最旧归档赛事（history 记录仍保留本场比分）
+    if (cand) changed = true;
+    else { // 全部已裁剪仍超限：丢弃最旧归档赛事（history 记录仍保留本场比分）
       if (!(state.archive || []).length) break;
-      state.archive.shift();
+      state.archive.shift(); changed = true;
     }
-    save();
   }
+  if (changed) save();
 }
 
 /* ########################################################################
